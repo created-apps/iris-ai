@@ -1,0 +1,24 @@
+[build]
+builder = "NIXPACKS"
+buildCommand = "pip install -r requirements.txt"
+
+[deploy]
+# Railway injects $PORT. Two workers keeps a slow Claude call from blocking
+# health checks and the archive browser; the archive metadata cache lives in
+# process memory, so each worker warms it independently on first request.
+#
+# --timeout 180 matters: /api/feedback and /api/novelty run an Opus call with
+# adaptive thinking and routinely exceed gunicorn's 30s default, which would
+# otherwise kill the worker mid-request and return a 502.
+startCommand = "gunicorn app:app --bind 0.0.0.0:$PORT --workers 2 --threads 4 --timeout 180 --access-logfile -"
+healthcheckPath = "/api/health"
+healthcheckTimeout = 120
+restartPolicyType = "ON_FAILURE"
+restartPolicyMaxRetries = 3
+
+# Set these in the Railway dashboard (Variables), not here -- this file is
+# committed and these are secrets:
+#   ANTHROPIC_API_KEY   CHROMA_API_KEY   CHROMA_TENANT
+#   CHROMA_DATABASE     ADMIN_API_KEY
+# Plus non-secret config:
+#   CHROMA_CLIENT=cloud   CHROMA_COLLECTION=isef_projects   EMBEDDER=default
