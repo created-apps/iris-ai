@@ -69,37 +69,106 @@ function ToolTrace({ calls }: { calls: ToolCall[] }) {
 function Answer({ text }: { text: string }) {
   const blocks = text.split(/\n{2,}/).filter(Boolean)
 
+  // **bold**, *italic* (project titles come back italicised), and `code`.
   const inline = (s: string) =>
-    s.split(/(\*\*[^*]+\*\*)/g).map((part, i) =>
-      part.startsWith('**') && part.endsWith('**') ? (
-        <strong key={i} className="font-semibold">
-          {part.slice(2, -2)}
-        </strong>
-      ) : (
-        <React.Fragment key={i}>{part}</React.Fragment>
-      ),
-    )
+    s.split(/(\*\*[^*]+\*\*|\*[^*\n]+\*|`[^`\n]+`)/g).map((part, i) => {
+      if (part.startsWith('**') && part.endsWith('**') && part.length > 4) {
+        return (
+          <strong key={i} className="font-semibold">
+            {part.slice(2, -2)}
+          </strong>
+        )
+      }
+      if (part.startsWith('*') && part.endsWith('*') && part.length > 2) {
+        return <em key={i}>{part.slice(1, -1)}</em>
+      }
+      if (part.startsWith('`') && part.endsWith('`') && part.length > 2) {
+        return (
+          <code key={i} className="rounded bg-muted px-1 py-0.5 font-mono text-[0.85em]">
+            {part.slice(1, -1)}
+          </code>
+        )
+      }
+      return <React.Fragment key={i}>{part}</React.Fragment>
+    })
 
   return (
     <div className="flex flex-col gap-3 text-sm leading-relaxed">
       {blocks.map((block, bi) => {
         const lines = block.split('\n')
-        const isList = lines.every((l) => /^\s*(?:[-*•]|\d+[.)])\s+/.test(l))
 
-        if (isList) {
+        // Markdown table: a pipe row, a |---|---| separator, then body rows.
+        if (lines.length >= 2 && /^\s*\|?[\s:|-]+\|[\s:|-]*$/.test(lines[1]) && lines[0].includes('|')) {
+          const cells = (row: string) =>
+            row.replace(/^\s*\|/, '').replace(/\|\s*$/, '').split('|').map((c) => c.trim())
+          const head = cells(lines[0])
+          const body = lines.slice(2).filter((l) => l.includes('|')).map(cells)
+
           return (
-            <ul key={bi} className="flex flex-col gap-1.5 pl-1">
-              {lines.map((l, li) => (
-                <li key={li} className="flex items-start gap-2">
-                  <span className="mt-[0.45rem] size-1.5 shrink-0 rounded-full bg-primary" aria-hidden />
-                  <span>{inline(l.replace(/^\s*(?:[-*•]|\d+[.)])\s+/, ''))}</span>
-                </li>
-              ))}
-            </ul>
+            <div key={bi} className="overflow-x-auto">
+              <table className="w-full border-collapse text-sm">
+                <thead>
+                  <tr className="border-b border-border">
+                    {head.map((h, i) => (
+                      <th
+                        key={i}
+                        className={cn(
+                          'px-3 py-2 font-medium text-muted-foreground',
+                          i === 0 ? 'text-left' : 'text-right',
+                        )}
+                      >
+                        {inline(h)}
+                      </th>
+                    ))}
+                  </tr>
+                </thead>
+                <tbody>
+                  {body.map((row, ri) => (
+                    <tr key={ri} className="border-b border-border/50 last:border-0">
+                      {row.map((c, ci) => (
+                        <td
+                          key={ci}
+                          className={cn(
+                            'px-3 py-2',
+                            ci === 0
+                              ? 'text-left font-medium'
+                              : 'text-right font-mono tabular-nums',
+                          )}
+                        >
+                          {inline(c)}
+                        </td>
+                      ))}
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
           )
         }
 
-        return <p key={bi}>{inline(block)}</p>
+        // A block often opens with a lead-in line and then turns into bullets
+        // ("What the numbers show:" followed by items), so split at the first
+        // bullet rather than requiring the whole block to be a list.
+        const BULLET = /^\s*(?:[-*•]|\d+[.)])\s+/
+        const firstBullet = lines.findIndex((l) => BULLET.test(l))
+        const items = firstBullet === -1 ? [] : lines.slice(firstBullet).filter((l) => BULLET.test(l))
+        const lead = (firstBullet === -1 ? lines : lines.slice(0, firstBullet)).join(' ').trim()
+
+        return (
+          <div key={bi} className="flex flex-col gap-2">
+            {lead && <p>{inline(lead)}</p>}
+            {items.length > 0 && (
+              <ul className="flex flex-col gap-1.5 pl-1">
+                {items.map((l, li) => (
+                  <li key={li} className="flex items-start gap-2">
+                    <span className="mt-[0.45rem] size-1.5 shrink-0 rounded-full bg-primary" aria-hidden />
+                    <span>{inline(l.replace(BULLET, ''))}</span>
+                  </li>
+                ))}
+              </ul>
+            )}
+          </div>
+        )
       })}
     </div>
   )

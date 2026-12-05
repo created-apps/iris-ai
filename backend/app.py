@@ -47,7 +47,7 @@ MODEL = "claude-opus-5"
 # The archive assistant runs on the current Opus. Its effort is set explicitly
 # because claude-opus-5-5 defaults to "medium", unlike earlier Opus models.
 CHAT_MODEL = "claude-opus-5-5"
-CHAT_MAX_ITERATIONS = 12   # bounds tool-loop cost on a runaway question
+CHAT_MAX_ITERATIONS = 16   # bounds tool-loop cost on a runaway question
 CHAT_MAX_TURNS = 20        # conversation turns accepted from the client
 COLLECTION_NAME = os.environ.get("CHROMA_COLLECTION", "isef_projects")
 ADMIN_API_KEY = os.environ.get("ADMIN_API_KEY")
@@ -635,12 +635,29 @@ def novelty():
 _trace = threading.local()
 
 
-def _record(name: str, **params) -> None:
+def _record(name: str, **params) -> str | None:
+    """Log a tool call for the UI trace, and refuse an exact repeat.
+
+    A model that finds one answer unhelpful will sometimes re-issue the
+    identical call until the iteration budget is gone and no text is ever
+    produced. Returning a result it has already seen cannot help it, so the
+    second identical call is answered with a nudge instead of the data, and
+    does not appear again in the trace.
+    """
     if getattr(_trace, "calls", None) is None:
         _trace.calls = []
-    _trace.calls.append(
-        {"tool": name, "params": {k: v for k, v in params.items() if v is not None}}
-    )
+    call = {"tool": name, "params": {k: v for k, v in params.items() if v is not None}}
+    if call in _trace.calls:
+        return json.dumps({
+            "error": "duplicate_call",
+            "detail": (
+                "You already made this exact call and have its result above. "
+                "Repeating it cannot return anything new. Change the arguments "
+                "or answer from what you have."
+            ),
+        })
+    _trace.calls.append(call)
+    return None
 
 
 def _brief(p: dict, abstract_chars: int = 320) -> dict:
@@ -687,9 +704,11 @@ def search_archive(
         limit: How many results, 1-25.
     """
     limit = max(1, min(int(limit), 25))
-    _record("search_archive", query=query, category=category, year_min=year_min,
+    dup = _record("search_archive", query=query, category=category, year_min=year_min,
             year_max=year_max, winners_only=winners_only or None,
             has_video=has_video or None, limit=limit)
+    if dup:
+        return dup
 
     results = semantic_search(query, limit, {
         "category": category, "year_min": year_min, "year_max": year_max,
@@ -710,7 +729,9 @@ def get_project_details(project_uid: str) -> str:
     Args:
         project_uid: The project's archive id, e.g. "ISEF-2023-EAEV042".
     """
-    _record("get_project_details", project_uid=project_uid)
+    dup = _record("get_project_details", project_uid=project_uid)
+    if dup:
+        return dup
     res = get_collection().get(ids=[project_uid], include=["documents", "metadatas"])
     if not res["ids"]:
         return json.dumps({"error": f"No project with uid {project_uid}."})
@@ -737,13 +758,17 @@ def archive_statistics(
 
     Args:
         group_by: Field to break the counts down by -- "category", "year",
-            "country", or "none" for the slice totals only.
+            "country", or "none" for the slice totals only. Grouping by a field
+            your filter already pins to one value is pointless, so that pivots
+            to the other field automatically.
         category: Restrict to one category (exact name).
         year: Restrict to one competition year.
         winners_only: Restrict to award winners.
     """
-    _record("archive_statistics", group_by=group_by, category=category,
+    dup = _record("archive_statistics", group_by=group_by, category=category,
             year=year, winners_only=winners_only or None)
+    if dup:
+        return dup
 
     rows = get_catalog()
     if category:
@@ -760,6 +785,15 @@ def archive_statistics(
                     (("category", category), ("year", year),
                      ("winners_only", winners_only or None)) if v},
     }
+
+    # Grouping by a field a filter has already pinned to one value produces a
+    # single bucket -- a non-answer the model tends to retry. Collapse it to the
+    # slice totals and say so, rather than handing back a degenerate breakdown.
+    pivot = None
+    if group_by == "category" and category:
+        pivot, group_by = "year", "year"
+    elif group_by == "year" and year:
+        pivot, group_by = "category", "category"
 
     # "winners" was the old name for the slice-totals-only mode; keep it working.
     if group_by in ("none", "winners"):
@@ -780,9 +814,14 @@ def archive_statistics(
             bucket["winners"] += 1
 
     ordered = sorted(counts.items(), key=lambda kv: (-kv[1]["count"], str(kv[0])))
+    if group_by == "year":
+        ordered = sorted(counts.items(), key=lambda kv: str(kv[0]))
+
     return json.dumps({
         **slice_info,
         "group_by": group_by,
+        **({"note": f'Your filter already pinned that field to one value, so '
+                    f'the breakdown is by "{pivot}" instead.'} if pivot else {}),
         "counts": [
             {"value": k, "count": v["count"], "winners": v["winners"]}
             for k, v in ordered[:40]
@@ -803,7 +842,9 @@ def assess_idea_saturation(idea: str, category: str | None = None) -> str:
         idea: Description of the proposed project.
         category: Restrict the comparison to one ISEF category, exact name.
     """
-    _record("assess_idea_saturation", idea=idea[:120], category=category)
+    dup = _record("assess_idea_saturation", idea=idea[:120], category=category)
+    if dup:
+        return dup
     neighbours = semantic_search(idea, 40, {"category": category} if category else {})
     metrics = score_neighbourhood(neighbours)
     closest = sorted(neighbours, key=lambda p: p["similarity"], reverse=True)[:8]
@@ -829,8 +870,14 @@ background knowledge about ISEF and never invent a project, title, student or aw
 If the tools return nothing useful, say so plainly.
 
 Use archive_statistics for counts, distributions and win rates. Its filters compose \
-with its grouping, so one call answers a cross-tab. Search results only show the \
-closest matches, so counting them answers "what is similar", not "how many exist".
+with its grouping, so one call answers a cross-tab: to see a category's trend over \
+time, filter to that category and group by year -- do not call it once per year. \
+Search results only show the closest matches, so counting them answers "what is \
+similar", not "how many exist".
+
+Never repeat a call you have already made with the same arguments; it returns the \
+same thing. If a result is not what you wanted, change the arguments or answer from \
+what you have. Your lookups are limited, so plan them before you spend them.
 
 Cite projects as: Title (Year, Category) with the award if it won. Keep answers tight \
 -- a few sentences plus a short list beats an essay. You are talking to staff, so skip \
@@ -838,6 +885,52 @@ the encouragement and give the direct read, including when an idea looks weak.
 
 The archive covers 2022-2026 only, so you cannot speak to earlier years. Note that \
 video material is thumbnails and links, not watchable footage."""
+
+
+def _text_of(message) -> str:
+    return "\n\n".join(
+        b.text for b in message.content if b.type == "text" and b.text
+    ).strip()
+
+
+def _wrap_up(runner) -> str:
+    """Make one tools-free call so the gathered results become an answer."""
+    thread = getattr(runner, "_thread", None)
+    messages = list(getattr(thread, "messages", []) or [])
+    if not messages:
+        return ""
+
+    # A trailing assistant turn whose tool_use blocks were never answered is not
+    # a valid prefix to continue from; drop it.
+    last = messages[-1]
+    role = last.get("role") if isinstance(last, dict) else getattr(last, "role", None)
+    if role == "assistant":
+        messages.pop()
+    if not messages:
+        return ""
+
+    messages.append({
+        "role": "user",
+        "content": (
+            "You have used your lookup budget. Answer now from what you already "
+            "retrieved. If something is genuinely unknown, say so in one line "
+            "rather than asking for more lookups."
+        ),
+    })
+
+    try:
+        closing = claude.beta.messages.create(
+            model=CHAT_MODEL,
+            max_tokens=4000,
+            system=CHAT_SYSTEM,
+            messages=messages,
+            thinking={"type": "adaptive"},
+            output_config={"effort": "low"},
+        )
+    except anthropic.APIError:
+        app.logger.exception("Wrap-up call failed")
+        return ""
+    return _text_of(closing)
 
 
 @app.post("/api/admin/chat")
@@ -881,7 +974,16 @@ def admin_chat():
     if final.stop_reason == "refusal":
         return jsonify(error="The model declined to answer that.", tool_calls=calls), 200
 
-    reply = "\n\n".join(b.text for b in final.content if b.type == "text" and b.text).strip()
+    reply = _text_of(final)
+
+    # The runner stops the moment it hits the iteration ceiling, which can land
+    # between a tool result and the answer -- leaving a final message with no
+    # text in it at all. The work is done by then, so rather than show the user
+    # nothing, ask once more with the tools withdrawn to force a written answer.
+    if not reply:
+        reply = _wrap_up(runner) or (
+            "I ran out of lookups before I could answer. Try a narrower question."
+        )
     return jsonify(
         reply=reply or "(no answer produced)",
         tool_calls=calls,
