@@ -865,7 +865,7 @@ def admin_chat():
     try:
         runner = claude.beta.messages.tool_runner(
             model=CHAT_MODEL,
-            max_tokens=8000,
+            max_tokens=20000,
             system=CHAT_SYSTEM,
             messages=messages,
             tools=CHAT_TOOLS,
