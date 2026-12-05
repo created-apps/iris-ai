@@ -12,6 +12,7 @@ import {
   PlaySquare,
   Radar,
   Database,
+  Bot,
   Sun,
   Moon,
   Menu,
@@ -44,6 +45,7 @@ const NAV: NavItem[] = [
   { href: '/videos', label: 'Presentations', icon: PlaySquare },
   { href: '/admin/novelty', label: 'Novelty', icon: Radar, admin: true },
   { href: '/admin/archive', label: 'Dataset', icon: Database, admin: true },
+  { href: '/admin/assistant', label: 'Assistant', icon: Bot, admin: true },
 ]
 
 function isActive(pathname: string, href: string) {

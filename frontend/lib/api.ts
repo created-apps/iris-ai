@@ -340,4 +340,44 @@ export async function fetchArchive(params: {
   }
 }
 
+// --- Archive assistant (admin) ---------------------------------------------
+
+export type ChatMessage = { role: 'user' | 'assistant'; content: string }
+
+/** One archive lookup the model made while answering. */
+export type ToolCall = {
+  tool: string
+  params: Record<string, string | number | boolean>
+}
+
+export type ChatReply = {
+  reply: string
+  toolCalls: ToolCall[]
+  stopReason: string | null
+  error?: string
+}
+
+/**
+ * Send the whole thread; the backend runs the tool loop and returns the final
+ * answer plus a trace of which archive lookups backed it.
+ */
+export async function askArchive(messages: ChatMessage[]): Promise<ChatReply> {
+  const data = await request<{
+    reply?: string
+    tool_calls?: ToolCall[]
+    stop_reason?: string | null
+    error?: string
+  }>('/admin/chat', {
+    method: 'POST',
+    body: JSON.stringify({ messages }),
+  })
+
+  return {
+    reply: data.reply ?? '',
+    toolCalls: data.tool_calls ?? [],
+    stopReason: data.stop_reason ?? null,
+    error: data.error,
+  }
+}
+
 export { ApiError }

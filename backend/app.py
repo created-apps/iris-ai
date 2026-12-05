@@ -19,13 +19,16 @@ Ingest the archive first with ingest_chroma.py.
 from __future__ import annotations
 
 import functools
+import json
 import os
 import secrets
+import threading
 import time
 from typing import Any
 
 import anthropic
 import chromadb
+from anthropic import beta_tool
 from dotenv import load_dotenv
 from chromadb.utils import embedding_functions
 from flask import Flask, jsonify, request
@@ -41,6 +44,11 @@ load_dotenv()
 # ---------------------------------------------------------------------------
 
 MODEL = "claude-opus-5"
+# The archive assistant runs on the current Opus. Its effort is set explicitly
+# because claude-opus-5-5 defaults to "medium", unlike earlier Opus models.
+CHAT_MODEL = "claude-opus-5-5"
+CHAT_MAX_ITERATIONS = 12   # bounds tool-loop cost on a runaway question
+CHAT_MAX_TURNS = 20        # conversation turns accepted from the client
 COLLECTION_NAME = os.environ.get("CHROMA_COLLECTION", "isef_projects")
 ADMIN_API_KEY = os.environ.get("ADMIN_API_KEY")
 ADMIN_PASSWORD = os.environ.get("ADMIN_PASSWORD")
@@ -107,7 +115,11 @@ def get_collection():
     return _collection
 
 
-claude = anthropic.Anthropic()
+# Brotli is declined deliberately. httpx2 calls the Brotli decompressor with
+# an `output_buffer_limit` keyword that the widely installed Brotli 1.1.0 build
+# (Anaconda's among them) does not accept, so every compressed response dies as
+# an APIConnectionError. gzip costs a few KB on JSON and always works.
+claude = anthropic.Anthropic(default_headers={"Accept-Encoding": "gzip, deflate"})
 
 
 # ---------------------------------------------------------------------------
@@ -610,6 +622,270 @@ def novelty():
             f"Projects from {RECENT_CUTOFF}+ are weighted most heavily; "
             f"weight halves roughly every two years back to 2022."
         ),
+    )
+
+
+# ---------------------------------------------------------------------------
+# archive assistant -- tools Claude calls to query the vector DB
+# ---------------------------------------------------------------------------
+
+# Each request records the tool calls it makes so the UI can show its work.
+# Thread-local because gunicorn runs threaded workers and the tool functions
+# are module-level singletons shared across requests.
+_trace = threading.local()
+
+
+def _record(name: str, **params) -> None:
+    if getattr(_trace, "calls", None) is None:
+        _trace.calls = []
+    _trace.calls.append(
+        {"tool": name, "params": {k: v for k, v in params.items() if v is not None}}
+    )
+
+
+def _brief(p: dict, abstract_chars: int = 320) -> dict:
+    """Compact projection -- full abstracts would blow up the context window."""
+    return {
+        "project_uid": p.get("project_uid"),
+        "title": p.get("title"),
+        "year": p.get("year"),
+        "category": p.get("category"),
+        "is_winner": p.get("is_winner"),
+        "awards": p.get("award_names") or None,
+        "school": p.get("school") or None,
+        "country": p.get("country") or None,
+        "similarity": p.get("similarity"),
+        "abstract_excerpt": (p.get("abstract") or "")[:abstract_chars],
+    }
+
+
+@beta_tool(strict=True)
+def search_archive(
+    query: str,
+    category: str | None = None,
+    year_min: int | None = None,
+    year_max: int | None = None,
+    winners_only: bool = False,
+    has_video: bool = False,
+    limit: int = 8,
+) -> str:
+    """Search the ISEF archive by meaning, not keywords.
+
+    Use this for any question about what projects exist, what has been done in
+    a research area, or which projects resemble an idea. Describe the research
+    topic in the query; the search is semantic, so phrase it as a description
+    rather than keywords. Returns an abstract excerpt per hit -- call
+    get_project_details for the full text of a specific project.
+
+    Args:
+        query: What to look for, e.g. "microplastic filtration using biochar".
+        category: Restrict to one of the 23 ISEF categories, exact name.
+        year_min: Earliest competition year to include (2022-2026).
+        year_max: Latest competition year to include (2022-2026).
+        winners_only: Only projects that won an award.
+        has_video: Only projects with presentation video material.
+        limit: How many results, 1-25.
+    """
+    limit = max(1, min(int(limit), 25))
+    _record("search_archive", query=query, category=category, year_min=year_min,
+            year_max=year_max, winners_only=winners_only or None,
+            has_video=has_video or None, limit=limit)
+
+    results = semantic_search(query, limit, {
+        "category": category, "year_min": year_min, "year_max": year_max,
+        "winners_only": winners_only, "has_video": has_video,
+    })
+    if not results:
+        return json.dumps({"count": 0, "note": "No projects matched. Try a broader query or drop a filter."})
+    return json.dumps({"count": len(results), "results": [_brief(p) for p in results]})
+
+
+@beta_tool(strict=True)
+def get_project_details(project_uid: str) -> str:
+    """Fetch one project's complete record, including its full abstract.
+
+    Use after search_archive when you need the whole abstract, the award list,
+    or the source links for a specific project.
+
+    Args:
+        project_uid: The project's archive id, e.g. "ISEF-2023-EAEV042".
+    """
+    _record("get_project_details", project_uid=project_uid)
+    res = get_collection().get(ids=[project_uid], include=["documents", "metadatas"])
+    if not res["ids"]:
+        return json.dumps({"error": f"No project with uid {project_uid}."})
+    return json.dumps(to_project(res["metadatas"][0], res["documents"][0]))
+
+
+@beta_tool(strict=True)
+def archive_statistics(
+    group_by: str = "category",
+    category: str | None = None,
+    year: int | None = None,
+    winners_only: bool = False,
+) -> str:
+    """Count projects exactly, over the whole archive or any slice of it.
+
+    Use for "how many", "which category has most", distribution questions, and
+    win-rate comparisons. Counting this way is exact; counting search results is
+    not, because search returns only the closest matches. The filters compose
+    with group_by, so a cross-tab such as "winners per year within one category"
+    is a single call.
+
+    Every response reports the size of the slice and how many of it won an
+    award, so a win rate never needs a second call.
+
+    Args:
+        group_by: Field to break the counts down by -- "category", "year",
+            "country", or "none" for the slice totals only.
+        category: Restrict to one category (exact name).
+        year: Restrict to one competition year.
+        winners_only: Restrict to award winners.
+    """
+    _record("archive_statistics", group_by=group_by, category=category,
+            year=year, winners_only=winners_only or None)
+
+    rows = get_catalog()
+    if category:
+        rows = [r for r in rows if r.get("category") == category]
+    if year:
+        rows = [r for r in rows if r.get("year") == year]
+    if winners_only:
+        rows = [r for r in rows if r.get("is_winner")]
+
+    slice_info = {
+        "matched": len(rows),
+        "winners": sum(1 for r in rows if r.get("is_winner")),
+        "filters": {k: v for k, v in
+                    (("category", category), ("year", year),
+                     ("winners_only", winners_only or None)) if v},
+    }
+
+    # "winners" was the old name for the slice-totals-only mode; keep it working.
+    if group_by in ("none", "winners"):
+        return json.dumps(slice_info)
+
+    field = {"category": "category", "year": "year", "country": "country"}.get(group_by)
+    if not field:
+        return json.dumps({
+            "error": 'group_by must be "category", "year", "country" or "none".'
+        })
+
+    counts: dict = {}
+    for r in rows:
+        key = r.get(field) or "(unknown)"
+        bucket = counts.setdefault(key, {"count": 0, "winners": 0})
+        bucket["count"] += 1
+        if r.get("is_winner"):
+            bucket["winners"] += 1
+
+    ordered = sorted(counts.items(), key=lambda kv: (-kv[1]["count"], str(kv[0])))
+    return json.dumps({
+        **slice_info,
+        "group_by": group_by,
+        "counts": [
+            {"value": k, "count": v["count"], "winners": v["winners"]}
+            for k, v in ordered[:40]
+        ],
+    })
+
+
+@beta_tool(strict=True)
+def assess_idea_saturation(idea: str, category: str | None = None) -> str:
+    """Measure how crowded the archive is around a proposed project idea.
+
+    Returns computed novelty and saturation scores plus the closest existing
+    projects. The numbers come from the archive's own geometry, weighted so
+    recent projects count far more than old ones -- report them as given
+    rather than estimating your own.
+
+    Args:
+        idea: Description of the proposed project.
+        category: Restrict the comparison to one ISEF category, exact name.
+    """
+    _record("assess_idea_saturation", idea=idea[:120], category=category)
+    neighbours = semantic_search(idea, 40, {"category": category} if category else {})
+    metrics = score_neighbourhood(neighbours)
+    closest = sorted(neighbours, key=lambda p: p["similarity"], reverse=True)[:8]
+    return json.dumps({
+        "metrics": metrics,
+        "interpretation": (
+            "novelty 0 = near-identical work exists, 100 = nothing close. "
+            "saturation 0 = empty field, 100 = heavily worked recently."
+        ),
+        "closest_projects": [_brief(p, 200) for p in closest],
+    })
+
+
+CHAT_TOOLS = [search_archive, get_project_details, archive_statistics, assess_idea_saturation]
+
+CHAT_SYSTEM = """You are the IRIS AI archive assistant, an internal tool for staff \
+who select and develop ISEF projects. You have search access to an archive of 6,749 \
+Regeneron ISEF finalist projects from 2022 to 2026, covering 23 categories.
+
+Always ground answers in the archive. Call a tool before making any claim about what \
+projects exist, how common something is, or how a field looks -- never answer from \
+background knowledge about ISEF and never invent a project, title, student or award. \
+If the tools return nothing useful, say so plainly.
+
+Use archive_statistics for counts, distributions and win rates. Its filters compose \
+with its grouping, so one call answers a cross-tab. Search results only show the \
+closest matches, so counting them answers "what is similar", not "how many exist".
+
+Cite projects as: Title (Year, Category) with the award if it won. Keep answers tight \
+-- a few sentences plus a short list beats an essay. You are talking to staff, so skip \
+the encouragement and give the direct read, including when an idea looks weak.
+
+The archive covers 2022-2026 only, so you cannot speak to earlier years. Note that \
+video material is thumbnails and links, not watchable footage."""
+
+
+@app.post("/api/admin/chat")
+@admin_required
+def admin_chat():
+    """
+    Open-ended assistant over the archive. Claude decides which tools to call;
+    the SDK's tool runner drives the loop and we return the final answer plus a
+    trace of what it looked up.
+    """
+    body = request.get_json(force=True) or {}
+    history = body.get("messages") or []
+    if not history:
+        return jsonify(error="No messages supplied."), 400
+
+    messages = [
+        {"role": m["role"], "content": str(m["content"])}
+        for m in history[-CHAT_MAX_TURNS:]
+        if m.get("role") in ("user", "assistant") and str(m.get("content") or "").strip()
+    ]
+    if not messages or messages[-1]["role"] != "user":
+        return jsonify(error="The last message must be from the user."), 400
+
+    _trace.calls = []
+    try:
+        runner = claude.beta.messages.tool_runner(
+            model=CHAT_MODEL,
+            max_tokens=8000,
+            system=CHAT_SYSTEM,
+            messages=messages,
+            tools=CHAT_TOOLS,
+            max_iterations=CHAT_MAX_ITERATIONS,
+            thinking={"type": "adaptive"},
+            output_config={"effort": "medium"},
+        )
+        final = runner.until_done()
+    finally:
+        calls = list(getattr(_trace, "calls", []))
+        _trace.calls = []
+
+    if final.stop_reason == "refusal":
+        return jsonify(error="The model declined to answer that.", tool_calls=calls), 200
+
+    reply = "\n\n".join(b.text for b in final.content if b.type == "text" and b.text).strip()
+    return jsonify(
+        reply=reply or "(no answer produced)",
+        tool_calls=calls,
+        stop_reason=final.stop_reason,
     )
 
 
